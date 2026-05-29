@@ -2,16 +2,22 @@ export default {
   // Nexos.ai 配置
   nexos: {
     baseUrl: 'https://workspace.nexos.ai',
-    chatId: process.env.NEXOS_CHAT_ID || 'b6aa7e13-5a78-4436-8668-700da8b6b790',
-    handlerId: '4839e638-49d1-4c97-a1e5-0ad68b317c4b', // 默认模型 ID
+    chatId: process.env.NEXOS_CHAT_ID || '',
+    handlerId: process.env.NEXOS_HANDLER_ID || '4839e638-49d1-4c97-a1e5-0ad68b317c4b',
     cookies: '', // 从环境变量读取
   },
   
   // 服务器配置
   server: {
     port: process.env.PORT || 3000,
-    host: process.env.HOST || '0.0.0.0'
+    host: process.env.HOST || '127.0.0.1'
   },
+
+  // API 密钥认证（设置后所有端点都需要 Bearer token）
+  apiKey: process.env.API_KEY || '',
+
+  // CORS 配置
+  corsOrigins: process.env.CORS_ORIGINS || '',
   
   // 模型 ID 映射（模型名称 -> nexos handler ID）
   modelMapping: {

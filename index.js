@@ -5,12 +5,64 @@ import dotenv from 'dotenv';
 import config from './config.js';
 import fs from 'fs';
 import path from 'path';
+import helmet from 'helmet';
+import cors from 'cors';
+import rateLimit from 'express-rate-limit';
+import crypto from 'crypto';
 
 // 加载环境变量
 dotenv.config();
 
 const app = express();
-app.use(express.json());
+
+// Security headers
+app.use(helmet());
+
+// CORS configuration
+const corsOptions = {
+  origin: config.corsOrigins
+    ? config.corsOrigins.split(',').map(o => o.trim())
+    : false,
+  methods: ['GET', 'POST'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Nexos-Chat-Id'],
+};
+app.use(cors(corsOptions));
+
+// Rate limiting
+const limiter = rateLimit({
+  windowMs: 1 * 60 * 1000, // 1 minute
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: { message: 'Too many requests, please try again later.', type: 'rate_limit_error' } },
+});
+app.use(limiter);
+
+app.use(express.json({ limit: '1mb' }));
+
+// Disable x-powered-by (belt-and-suspenders; helmet also does this)
+app.disable('x-powered-by');
+
+// UUID v4 format validator
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isValidUUID(value) {
+  return typeof value === 'string' && UUID_RE.test(value);
+}
+
+// Authentication middleware
+function authenticate(req, res, next) {
+  if (!config.apiKey) return next(); // no key configured — skip
+  const authHeader = req.headers['authorization'];
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: { message: 'Missing or invalid Authorization header', type: 'auth_error' } });
+  }
+  const token = authHeader.slice(7);
+  if (token !== config.apiKey) {
+    return res.status(403).json({ error: { message: 'Invalid API key', type: 'auth_error' } });
+  }
+  next();
+}
+app.use(authenticate);
 
 // 当前 Chat ID 文件路径
 const CURRENT_CHAT_FILE = './current-chat.json';
@@ -55,22 +107,23 @@ app.get('/v1/models', (req, res) => {
 app.get('/v1/files/:chatId/:fileId/download', async (req, res) => {
   try {
     const { chatId, fileId } = req.params;
-    console.log(`\n=== File download request ===`);
-    console.log(`Chat ID: ${chatId}, File ID: ${fileId}`);
+
+    // Validate UUID format to prevent path traversal / SSRF
+    if (!isValidUUID(chatId) || !isValidUUID(fileId)) {
+      return res.status(400).json({ error: { message: 'Invalid chatId or fileId format', type: 'validation_error' } });
+    }
     
     // 获取 cookies
     let cookies = process.env.NEXOS_COOKIES || config.nexos.cookies;
     if (!cookies) {
-      console.error('NEXOS_COOKIES not configured');
       return res.status(500).json({ 
-        error: 'NEXOS_COOKIES not configured in .env file' 
+        error: { message: 'Server credentials not configured', type: 'config_error' }
       });
     }
     cookies = cookies.replace(/[\r\n]/g, '').trim();
     
     // 构建 nexos.ai 文件下载 URL
     const fileUrl = `${config.nexos.baseUrl}/api/chat/${chatId}/files/${fileId}/download`;
-    console.log(`Downloading from: ${fileUrl}`);
     
     // 请求文件
     const response = await axios.get(fileUrl, {
@@ -85,32 +138,22 @@ app.get('/v1/files/:chatId/:fileId/download', async (req, res) => {
       responseType: 'stream'
     });
     
-    // 转发响应头
-    if (response.headers['content-type']) {
-      res.setHeader('Content-Type', response.headers['content-type']);
-    }
-    if (response.headers['content-length']) {
-      res.setHeader('Content-Length', response.headers['content-length']);
-    }
-    if (response.headers['content-disposition']) {
-      res.setHeader('Content-Disposition', response.headers['content-disposition']);
+    // 转发响应头（只允许安全的头）
+    const safeHeaders = ['content-type', 'content-length', 'content-disposition'];
+    for (const h of safeHeaders) {
+      if (response.headers[h]) {
+        res.setHeader(h, response.headers[h]);
+      }
     }
     
     // 流式传输文件
     response.data.pipe(res);
-    
-    console.log('File download successful');
   } catch (error) {
-    console.error('\n=== File download error ===');
-    console.error('Error message:', error.message);
-    if (error.response) {
-      console.error('Response status:', error.response.status);
-      console.error('Response data:', error.response.data);
-    }
-    
-    res.status(error.response?.status || 500).json({
+    console.error('File download error:', error.message);
+    const status = error.response?.status || 500;
+    res.status(status).json({
       error: {
-        message: error.message,
+        message: status === 500 ? 'Internal server error' : 'File download failed',
         type: 'file_download_error'
       }
     });
@@ -120,28 +163,38 @@ app.get('/v1/files/:chatId/:fileId/download', async (req, res) => {
 // v1/chat/completions 接口
 app.post('/v1/chat/completions', async (req, res) => {
   try {
-    console.log('\n=== New chat request ===');
     const { messages, model, temperature = 1, max_tokens = 128000, stream = false } = req.body;
-    console.log('Messages:', JSON.stringify(messages, null, 2));
+
+    // Input validation
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: { message: '"messages" must be a non-empty array', type: 'validation_error' } });
+    }
+    for (const msg of messages) {
+      if (!msg || typeof msg.role !== 'string' || typeof msg.content !== 'string') {
+        return res.status(400).json({ error: { message: 'Each message must have a string "role" and "content"', type: 'validation_error' } });
+      }
+    }
+    if (model && typeof model !== 'string') {
+      return res.status(400).json({ error: { message: '"model" must be a string', type: 'validation_error' } });
+    }
     
     // 支持通过 header 或 body 指定 chat ID，否则使用当前活动的 chat ID
     const chatId = req.headers['x-nexos-chat-id'] || req.body.chat_id || getCurrentChatId();
-    console.log('Using Chat ID:', chatId);
+    if (!isValidUUID(chatId)) {
+      return res.status(400).json({ error: { message: 'Invalid or missing chat ID (must be a valid UUID)', type: 'validation_error' } });
+    }
     
     // 提取最后一条用户消息
     const lastUserMessage = messages.filter(m => m.role === 'user').pop();
     if (!lastUserMessage) {
-      console.error('No user message found');
-      return res.status(400).json({ error: 'No user message found' });
+      return res.status(400).json({ error: { message: 'No user message found', type: 'validation_error' } });
     }
-    console.log('User message:', lastUserMessage.content);
 
     // 获取 cookies 并清理
     let cookies = process.env.NEXOS_COOKIES || config.nexos.cookies;
     if (!cookies) {
-      console.error('NEXOS_COOKIES not configured');
       return res.status(500).json({ 
-        error: 'NEXOS_COOKIES not configured in .env file' 
+        error: { message: 'Server credentials not configured', type: 'config_error' }
       });
     }
     cookies = cookies.replace(/[\r\n]/g, '').trim();
@@ -151,24 +204,17 @@ app.post('/v1/chat/completions', async (req, res) => {
     let handlerId = config.modelMapping[requestedModel];
     
     if (!handlerId) {
-      console.warn(`Model '${requestedModel}' not found in mapping, using default model`);
       handlerId = config.nexos.handlerId;
     }
-    
-    console.log('Requested model:', requestedModel);
-    console.log('Using handler ID:', handlerId);
 
     // 根据模型调整 max_tokens（Gemini 模型最大支持 65536）
     let adjustedMaxTokens = max_tokens;
     const isGeminiModel = requestedModel.toLowerCase().includes('gemini');
     if (isGeminiModel && max_tokens > 65536) {
       adjustedMaxTokens = 65536;
-      console.log(`Adjusted max_tokens from ${max_tokens} to ${adjustedMaxTokens} for Gemini model`);
     }
-    console.log(`Final max_tokens to be used: ${adjustedMaxTokens}`);
 
     // 获取对话历史以获得最新消息 ID
-    console.log('Fetching chat history...');
     let lastMessageId = null;
     
     // 检查是否禁用历史记录（通过环境变量或请求参数）
@@ -194,15 +240,10 @@ app.post('/v1/chat/completions', async (req, res) => {
         // 从历史记录中获取最新消息 ID
         if (historyResponse.data && historyResponse.data.items && historyResponse.data.items.length > 0) {
           lastMessageId = historyResponse.data.items[0].id;
-          console.log('Got last message ID:', lastMessageId);
-        } else {
-          console.log('No history items found');
         }
       } catch (historyError) {
-        console.warn('Failed to fetch history, will try without last_message_id:', historyError.message);
+        console.warn('Failed to fetch history:', historyError.message);
       }
-    } else {
-      console.log('History disabled, starting fresh conversation');
     }
 
     // 构建 nexos.ai 请求 - 注意：不要给字符串加引号
@@ -252,10 +293,6 @@ app.post('/v1/chat/completions', async (req, res) => {
     }
     
     formData.append('data', JSON.stringify(nexosData));
-    console.log('Nexos data:', JSON.stringify(nexosData, null, 2));
-
-    console.log('Cookie configured, length:', cookies.length);
-    console.log('Sending request to:', `${config.nexos.baseUrl}/api/chat/${chatId}`);
 
     // 发送请求到 nexos.ai
     const response = await axios.post(
@@ -280,28 +317,18 @@ app.post('/v1/chat/completions', async (req, res) => {
       }
     );
 
-    console.log('Response status:', response.status);
-
-    // 检查是否是流式请求
-    console.log('Stream mode:', stream);
-
     // 读取响应数据
     let responseData = response.data;
     if (Buffer.isBuffer(responseData)) {
       responseData = responseData.toString('utf-8');
-      console.log('Response data (from buffer):', responseData);
     } else if (typeof responseData === 'string') {
-      console.log('Response data (string):', responseData);
+      // already a string
     } else if (responseData && typeof responseData === 'object' && responseData.read) {
-      // 如果是流，读取它
       const chunks = [];
       for await (const chunk of responseData) {
         chunks.push(chunk);
       }
       responseData = Buffer.concat(chunks).toString('utf-8');
-      console.log('Response data (from stream):', responseData);
-    } else {
-      console.log('Response data (object):', responseData);
     }
 
     // 尝试解析 JSON
@@ -314,23 +341,17 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     // 检查响应状态
     if (response.status !== 200) {
-      console.error('Nexos API error:', response.status, response.statusText);
-      console.error('Parsed error data:', parsedData);
+      console.error('Upstream API error:', response.status);
       return res.status(response.status).json({
         error: {
-          message: `Nexos API returned ${response.status}: ${response.statusText}`,
-          type: 'nexos_api_error',
-          details: parsedData
+          message: `Upstream API error (${response.status})`,
+          type: 'upstream_error'
         }
       });
     }
 
-    console.log('Success! Parsed data:', parsedData);
-    console.log('About to process response, stream mode:', stream);
-
     if (stream) {
       // 流式响应 - 解析 SSE 并转换为 OpenAI 格式
-      console.log('Processing as streaming response...');
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
@@ -354,7 +375,6 @@ app.post('/v1/chat/completions', async (req, res) => {
                   for (const file of result.files.files) {
                     if (file.name && file.file_uuid) {
                       fileMapping[file.name] = file.file_uuid;
-                      console.log(`File mapping: ${file.name} -> ${file.file_uuid}`);
                     }
                   }
                 }
@@ -378,11 +398,9 @@ app.post('/v1/chat/completions', async (req, res) => {
                   (match, alt, filename) => {
                     const fileUuid = fileMapping[filename];
                     if (fileUuid) {
-                      const proxyUrl = `http://${req.get('host') || `${config.server.host}:${config.server.port}`}/v1/files/${chatId}/${fileUuid}/download`;
-                      console.log(`✓ Replaced image link: ${filename} -> ${proxyUrl}`);
+                      const proxyUrl = `/v1/files/${chatId}/${fileUuid}/download`;
                       return `![${alt}](${proxyUrl})`;
                     }
-                    console.warn(`✗ No file UUID found for: ${filename}`);
                     return match;
                   }
                 );
@@ -428,8 +446,7 @@ app.post('/v1/chat/completions', async (req, res) => {
           (match, alt, filename) => {
             const fileUuid = fileMapping[filename];
             if (fileUuid) {
-              const proxyUrl = `http://${req.get('host') || `${config.server.host}:${config.server.port}`}/v1/files/${chatId}/${fileUuid}/download`;
-              console.log(`✓ Replaced image link (final): ${filename} -> ${proxyUrl}`);
+              const proxyUrl = `/v1/files/${chatId}/${fileUuid}/download`;
               return `![${alt}](${proxyUrl})`;
             }
             return match;
@@ -459,7 +476,7 @@ app.post('/v1/chat/completions', async (req, res) => {
         }
       }
       
-      console.log(`Sent ${chunksSent} chunks in streaming mode`);
+
       res.write('data: [DONE]\n\n');
       res.end();
     } else {
@@ -494,11 +511,6 @@ app.post('/v1/chat/completions', async (req, res) => {
               }
             }
             
-            // 记录所有数据结构用于调试
-            if (jsonData.content) {
-              console.log('Content structure:', JSON.stringify(jsonData.content, null, 2));
-            }
-            
             if (jsonData.content && jsonData.content.text !== undefined) {
               // content_type 在顶层，区分 thinking 和实际文本
               if (jsonData.content_type === 'text' && jsonData.content.text) {
@@ -508,22 +520,14 @@ app.post('/v1/chat/completions', async (req, res) => {
                 thinkingChunks++;
               }
             }
-            // 检查是否有错误
-            if (jsonData.content && jsonData.content.error) {
-              console.warn('Content error:', jsonData.content.error);
-            }
+
           } catch (e) {
             // 忽略解析错误
           }
         }
       }
       
-      console.log(`Event types found: ${allEvents.join(', ')}`);
-      console.log(`Extracted ${textChunks} text chunks, ${thinkingChunks} thinking chunks`);
-      console.log(`Full text length: ${fullText.length}`);
-      if (fullText.length > 0) {
-        console.log(`First 200 chars: ${fullText.substring(0, 200)}`);
-      }
+
       
       // 替换 sandbox 格式的图片链接
       let processedText = fullText.replace(
@@ -531,11 +535,9 @@ app.post('/v1/chat/completions', async (req, res) => {
         (match, alt, filename) => {
           const fileUuid = fileMapping[filename];
           if (fileUuid) {
-            const proxyUrl = `http://${req.get('host') || `${config.server.host}:${config.server.port}`}/v1/files/${chatId}/${fileUuid}/download`;
-            console.log(`Replaced image link: ${filename} -> ${proxyUrl}`);
+            const proxyUrl = `/v1/files/${chatId}/${fileUuid}/download`;
             return `![${alt}](${proxyUrl})`;
           }
-          console.warn(`No file UUID found for: ${filename}`);
           return match;
         }
       );
@@ -568,22 +570,11 @@ app.post('/v1/chat/completions', async (req, res) => {
       });
     }
   } catch (error) {
-    console.error('\n=== Error occurred ===');
-    console.error('Error message:', error.message);
-    if (error.response) {
-      console.error('Response status:', error.response.status);
-      console.error('Response headers:', error.response.headers);
-      console.error('Response data:', error.response.data);
-    }
-    if (error.request && !error.response) {
-      console.error('Request was made but no response received');
-    }
-    
+    console.error('Chat completions error:', error.message);
     res.status(500).json({
       error: {
-        message: error.message,
-        type: 'api_error',
-        details: error.response?.data
+        message: 'Internal server error',
+        type: 'api_error'
       }
     });
   }
@@ -591,11 +582,7 @@ app.post('/v1/chat/completions', async (req, res) => {
 
 // 辅助函数
 function generateMessageId() {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = Math.random() * 16 | 0;
-    const v = c === 'x' ? r : (r & 0x3 | 0x8);
-    return v.toString(16);
-  });
+  return crypto.randomUUID();
 }
 
 function replaceImageLinks(text, chatId, serverHost) {
@@ -611,7 +598,7 @@ function replaceImageLinks(text, chatId, serverHost) {
   // 替换直接的 nexos.ai 文件下载链接
   const nexosPattern = new RegExp(`${config.nexos.baseUrl}/api/chat/([^/]+)/files/([^/]+)/download`, 'g');
   text = text.replace(nexosPattern, (match, cId, fileId) => {
-    return `http://${serverHost}/v1/files/${cId}/${fileId}/download`;
+    return `/v1/files/${cId}/${fileId}/download`;
   });
   
   return text;
@@ -628,13 +615,11 @@ function extractContent(data) {
 // 创建新对话的端点
 app.post('/v1/chat/create', async (req, res) => {
   try {
-    console.log('\n=== Creating new chat ===');
-    
     // 获取 cookies
     let cookies = process.env.NEXOS_COOKIES || config.nexos.cookies;
     if (!cookies) {
       return res.status(500).json({ 
-        error: 'NEXOS_COOKIES not configured in .env file' 
+        error: { message: 'Server credentials not configured', type: 'config_error' }
       });
     }
     cookies = cookies.replace(/[\r\n]/g, '').trim();
@@ -659,7 +644,6 @@ app.post('/v1/chat/create', async (req, res) => {
     
     if (chatIdMatch && chatIdMatch[1]) {
       const newChatId = chatIdMatch[1];
-      console.log(`Created new chat ID: ${newChatId}`);
       
       // 自动设置为当前活动的 Chat ID
       const autoSwitch = req.body.auto_switch !== false; // 默认自动切换
@@ -677,17 +661,15 @@ app.post('/v1/chat/create', async (req, res) => {
           : `New chat created: ${newChatId}. Call POST /v1/chat/switch with chatId to switch to it.`
       });
     } else {
-      console.error('Failed to extract chat ID from response:', responseData);
       res.status(500).json({
-        error: 'Failed to extract chat ID from response',
-        response: responseData
+        error: { message: 'Failed to create new chat', type: 'api_error' }
       });
     }
   } catch (error) {
     console.error('Error creating chat:', error.message);
     res.status(500).json({
       error: {
-        message: error.message,
+        message: 'Internal server error',
         type: 'api_error'
       }
     });
@@ -698,9 +680,9 @@ app.post('/v1/chat/create', async (req, res) => {
 app.post('/v1/chat/switch', (req, res) => {
   const { chatId } = req.body;
   
-  if (!chatId) {
+  if (!chatId || !isValidUUID(chatId)) {
     return res.status(400).json({
-      error: 'chatId is required'
+      error: { message: 'A valid chatId (UUID) is required', type: 'validation_error' }
     });
   }
   
